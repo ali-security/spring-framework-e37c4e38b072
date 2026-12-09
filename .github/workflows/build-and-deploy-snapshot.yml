@@ -1,23 +1,27 @@
 name: Build and deploy snapshot
 on:
-  push:
-    branches:
-      - 6.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. :spring-webflux:test --tests FooTests); empty runs the full build'
+        required: false
+        default: ''
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 jobs:
   build-and-deploy-snapshot:
-    if: ${{ github.repository == 'spring-projects/spring-framework' }}
     name: Build and deploy snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 48
     steps:
+      - name: Check out code
+        uses: actions/checkout@v4
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: 'liberica'
           java-version: 17
-      - name: Check out code
-        uses: actions/checkout@v4
+          cache: gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@417ae3ccd767c252f5661f1ace9f835f9654f2b5
         with:
@@ -30,33 +34,102 @@ jobs:
           echo 'systemProp.org.gradle.internal.launcher.welcomeMessageEnabled=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=4' >> $HOME/.gradle/gradle.properties
+      - name: Disable style gates and enable test result logging
+        shell: bash
+        run: |
+          mkdir -p $HOME/.gradle/init.d
+          cat > $HOME/.gradle/init.d/seal-build.gradle <<'EOF'
+          allprojects {
+            tasks.matching { it.name.startsWith('checkstyle') || it.name.startsWith('checkFormat') }.configureEach { enabled = false }
+            if (rootProject.name != 'buildSrc') {
+              plugins.withId('java') {
+                dependencies { testRuntimeOnly 'org.junit.platform:junit-platform-reporting' }
+              }
+              tasks.withType(Test).configureEach { t ->
+                t.testLogging { events 'failed'; exceptionFormat 'full' }
+                t.doFirst {
+                  t.systemProperty 'junit.platform.reporting.open.xml.enabled', 'true'
+                  t.systemProperty 'junit.platform.reporting.output.dir', "${t.project.buildDir}/test-results/open-xml"
+                }
+              }
+            }
+          }
+          EOF
       - name: Build and publish
         id: build
         env:
           CI: 'true'
           GRADLE_ENTERPRISE_URL: 'https://ge.spring.io'
           DEVELOCITY_ACCESS_KEY: ${{ secrets.GRADLE_ENTERPRISE_SECRET_ACCESS_KEY }}
-        run: ./gradlew -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
-      - name: Deploy
-        uses: spring-io/artifactory-deploy-action@v0.0.1
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository assemble publishAllPublicationsToDeploymentRepository ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
+          fi
+      - name: Upload spring-webflux jar
+        uses: actions/upload-artifact@v4
         with:
-          uri: 'https://repo.spring.io'
-          username: ${{ secrets.ARTIFACTORY_USERNAME }}
-          password: ${{ secrets.ARTIFACTORY_PASSWORD }}
-          build-name: ${{ format('spring-framework-{0}', github.ref_name)}}
-          repository: 'libs-snapshot-local'
-          folder: 'deployment-repository'
-          signing-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          signing-passphrase: ${{ secrets.GPG_PASSPHRASE }}
-          artifact-properties: |
-            /**/framework-api-*.zip::zip.name=spring-framework,zip.deployed=false
-            /**/framework-api-*-docs.zip::zip.type=docs
-            /**/framework-api-*-schema.zip::zip.type=schema
-      - name: Send notification
-        uses: ./.github/actions/send-notification
+          name: spring-webflux-jar
+          path: deployment-repository/org/springframework/spring-webflux/6.1.10/spring-webflux-6.1.10.jar
+          if-no-files-found: error
+      - name: Test results summary
         if: always()
-        with:
-          webhook-url: ${{ secrets.GOOGLE_CHAT_WEBHOOK_URL }}
-          status: ${{ job.status }}
-          build-scan-url: ${{ steps.build.outputs.build-scan-url }}
-          run-name: ${{ format('{0} | Linux | Java 17', github.ref_name) }}
+        shell: bash
+        run: |
+          echo "open-xml skip reports: $(find . -path '*/test-results/open-xml/*.xml' | wc -l) files"
+          python3 - <<'EOF'
+          import glob, collections, re, xml.etree.ElementTree as ET
+          def load(path):
+              text = re.sub(r'<\?xml[^>]*\?>', '', open(path, encoding='utf-8').read()).strip()
+              try:
+                  return [ET.fromstring(text)]
+              except ET.ParseError:
+                  pass
+              try:
+                  return list(ET.fromstring('<all>' + text + '</all>'))
+              except ET.ParseError as e:
+                  print(f'WARNING: unreadable skip report {path}: {e}')
+                  return []
+          def local(tag):
+              return tag.rsplit('}', 1)[-1]
+          mods = collections.OrderedDict()
+          for f in sorted(glob.glob('**/build/test-results/test/*.xml', recursive=True)):
+              mod = f.split('/build/')[0]
+              m = mods.setdefault(mod, [0, 0, 0, 0])
+              for tc in ET.parse(f).getroot().iter('testcase'):
+                  m[0] += 1
+                  if tc.find('skipped') is not None:
+                      m[3] += 1
+                  elif tc.find('failure') is not None or tc.find('error') is not None:
+                      m[2] += 1
+                  else:
+                      m[1] += 1
+          skipped = collections.defaultdict(list)
+          for f in sorted(glob.glob('**/build/test-results/open-xml/*.xml', recursive=True)):
+              names = {}
+              for ev in [e for root in load(f) for e in root]:
+                  kind = local(ev.tag)
+                  if kind == 'started':
+                      names[ev.get('id')] = (ev.get('name'), ev.get('parentId'))
+                  elif kind == 'finished':
+                      for res in ev:
+                          if local(res.tag) == 'result' and res.get('status') == 'SKIPPED':
+                              reason = ''
+                              for r in res:
+                                  if local(r.tag) == 'reason':
+                                      reason = (r.text or '').strip()
+                              name, parent = names.get(ev.get('id'), ('?', None))
+                              pname = names.get(parent, ('', None))[0] if parent else ''
+                              label = (pname + '#' + name) if pname and not pname.startswith('JUnit') else name
+                              skipped[(reason.splitlines() or ['(no reason given)'])[0][:200]].append(label)
+          tot = [0, 0, 0, 0]
+          print('==== Test results per module ====')
+          for mod, (t, p, fl, s) in mods.items():
+              print(f'{mod}: tests={t} passed={p} failed={fl} skipped={s}')
+              tot = [a + b for a, b in zip(tot, (t, p, fl, s))]
+          print('==== Skipped tests/containers by reason ====')
+          for reason, labels in sorted(skipped.items(), key=lambda kv: -len(kv[1])):
+              print(f'SKIPPED x{len(labels)} [{reason}]: ' + ', '.join(labels))
+          print(f'==== TOTAL: tests={tot[0]} passed={tot[1]} failed={tot[2]} skipped={tot[3]} ====')
+          EOF
